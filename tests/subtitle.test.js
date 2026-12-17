@@ -1,6 +1,6 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { fixText, fixSubtitleFile, decodeAuto } = require('../subtitle.js');
+const { fixText, fixSubtitleFile, processWithReport, decodeAuto } = require('../subtitle.js');
 const R = '\u202b', P = '\u202c';
 
 test('only RTL text gets an embedding and existing controls are preserved', () => {
@@ -97,4 +97,14 @@ test('guesses pure Arabic UTF-16 both byte orders and flags ambiguous text', () 
   assert.equal(decodeAuto(Buffer.from('a\x06b')).guessed, true);
   assert.equal(decodeAuto(Buffer.from('مرحبا', 'utf8')).text, 'مرحبا');
   assert.throws(() => decodeAuto(Uint8Array.from([255,254,65])), /encoded data/i);
+});
+
+test('recovers VTT timing after the WEBVTT header and reports unparsable files', () => {
+  const input = 'WEBVTT\n00:00:01.000 --> 00:00:02.000\nمرحبا\n';
+  const expected = input.replace('مرحبا', R + 'مرحبا' + P);
+  assert.equal(fixSubtitleFile(input, 'vtt'), expected);
+  const report = processWithReport(input, 'vtt');
+  assert.equal(report.text, expected);
+  assert.equal(report.cueCount, 1);
+  assert.equal(processWithReport('WEBVTT\n\nSTYLE\n::cue { color: red }\n\nHello\n', 'vtt').cueCount, 0);
 });

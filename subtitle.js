@@ -30,6 +30,11 @@
     for (let i = 0; i < lines.length; i += 2) {
       const line = lines[i];
       if (!line.trim()) { inCue = false; block = null; continue; }
+      // NOTE blocks may not contain -->. A valid timing line there—or directly
+      // after the WEBVTT header, whose blank separator is mandatory—is likely
+      // a cue after a missing blank line; keep STYLE/REGION conservative so
+      // their content is never accidentally promoted to subtitle text.
+      if (timing.test(line) && (!block || block === 'NOTE' || block === 'header')) {
       // NOTE blocks may not contain -->. A valid timing line there is likely
       // a cue after a missing blank line; do not apply this to STYLE/REGION or
       // headers, whose content must not accidentally become subtitle text.
@@ -76,10 +81,26 @@
     return lines.join('');
   }
 
-  function fixSubtitleFile(content, format) {
-    const kind = (format || '').toLowerCase() || (/^\ufeff?WEBVTT(?:\s|$)/i.test(content) ? 'vtt' : /^\s*\[Script Info\]/im.test(content) ? 'ass' : 'srt');
-    if (kind === 'ass') return processASS(content);
-    return processCues(content, kind === 'vtt');
+  // Pure Arabic UTF-16 can have no NUL bytes. Only consider it when bytes
+  // contain suspicious C0 controls and one byte order yields predominantly
+  // Arabic letters; otherwise leave ambiguous input for the user to review.
+  function guessArabicUtf16(bytes) {
+    if (bytes.length < 8 || bytes.length % 2) return null;
+    const sample = bytes.subarray(0, Math.min(bytes.length, 4096));
+    let controls = 0;
+    for (const byte of sample) if (byte < 32 && byte !== 9 && byte !== 10 && byte !== 13) controls++;
+    if (controls < 2 || controls < sample.length / 8) return null;
+    const candidates = [];
+    for (const encoding of ['utf-16le', 'utf-16be']) {
+      try {
+        const text = new TextDecoder(encoding, { fatal: true }).decode(sample);
+        const chars = Array.from(text);
+        const arabic = chars.filter(ch => /\p{Script=Arabic}/u.test(ch) && /\p{Letter}/u.test(ch)).length;
+        const bad = chars.filter(ch => /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\ufffd]/u.test(ch)).length;
+        if (arabic >= 4 && arabic / chars.length >= 0.6 && bad === 0) candidates.push({ encoding, arabic });
+      } catch (_) { /* invalid UTF-16 */ }
+    }
+    return candidates.length === 1 ? candidates[0].encoding : null;
   }
 
   // Pure Arabic UTF-16 can have no NUL bytes. Only consider it when bytes
@@ -151,7 +172,21 @@
     return { text: new TextDecoder(encoding, { fatal: true }).decode(bytes), encoding: encoding.toUpperCase() };
   }
 
-  const api = { fixText, fixSubtitleFile, decodeAuto };
+  // Also returns how many cue text lines were found so callers can warn when
+  // a malformed file silently yields no subtitles.
+  function processWithReport(content, format) {
+    const kind = (format || '').toLowerCase() || (/^\ufeff?WEBVTT(?:\s|$)/i.test(content) ? 'vtt' : /^\s*\[Script Info\]/im.test(content) ? 'ass' : 'srt');
+    if (kind === 'ass') return { text: processASS(content), kind };
+    const text = processCues(content, kind === 'vtt');
+    const cues = text.match(/^\s*(?:\d{2,}:)?\d{2}:\d{2}[,.]\d{1,3}\s*-->\s*(?:\d{2,}:)?\d{2}:\d{2}[,.]\d{1,3}/gm) || [];
+    return { text, kind, cueCount: cues.length };
+  }
+
+  function fixSubtitleFile(content, format) {
+    return processWithReport(content, format).text;
+  }
+
+  const api = { fixText, fixSubtitleFile, processWithReport, decodeAuto };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.SubtitleFix = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);
