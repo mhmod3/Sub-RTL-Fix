@@ -21,17 +21,28 @@
   function processCues(content, vtt) {
     // Keep every original line ending, blank line, cue identifier and setting.
     const lines = content.split(/(\r\n|\n|\r)/);
-    let inCue = false, skipBlock = vtt;
+    let inCue = false, block = vtt ? 'header' : null;
+    // Accept common SRT timestamp deviations without changing the source line.
+    // VTT uses its own stricter timestamp syntax.
+    const timing = vtt
+      ? /^\s*(?:\d{2,}:)?\d{2}:\d{2}\.\d{3}\s+-->\s+(?:\d{2,}:)?\d{2}:\d{2}\.\d{3}(?:\s|$)/
+      : /^\s*(?:\d{2,}:)?\d{2}:\d{2}(?:[,.]\d{1,3})?\s*-->\s*(?:\d{2,}:)?\d{2}:\d{2}(?:[,.]\d{1,3})?(?:\s|$)/;
     for (let i = 0; i < lines.length; i += 2) {
       const line = lines[i];
-      if (!line.trim()) { inCue = false; skipBlock = false; continue; }
-      if (vtt && !inCue && /^(?:NOTE(?:\s|$)|STYLE(?:\s|$)|REGION(?:\s|$)|WEBVTT(?:\s|$))/.test(line)) skipBlock = true;
-      if (skipBlock) continue;
-      if (!inCue && /^\s*(?:\d{2,}:)?\d{2}:\d{2}[,.]\d{3}\s+-->\s+(?:\d{2,}:)?\d{2}:\d{2}[,.]\d{3}(?:\s|$)/.test(line)) {
-        inCue = true;
-      } else if (inCue) {
-        lines[i] = fixText(line);
+      if (!line.trim()) { inCue = false; block = null; continue; }
+      // NOTE blocks may not contain -->. A valid timing line there—or directly
+      // after the WEBVTT header, whose blank separator is mandatory—is likely
+      // a cue after a missing blank line; keep STYLE/REGION conservative so
+      // their content is never accidentally promoted to subtitle text.
+      if (timing.test(line) && (!block || block === 'NOTE' || block === 'header')) {
+        inCue = true; block = null; continue;
       }
+      if (block) continue;
+      if (vtt && !inCue && /^(NOTE(?:\s|$)|STYLE(?:\s|$)|REGION(?:\s|$)|WEBVTT(?:\s|$))/.test(line)) {
+        block = line.match(/^(NOTE|STYLE|REGION|WEBVTT)/)[1];
+        continue;
+      }
+      if (inCue) lines[i] = fixText(line);
     }
     return lines.join('');
   }
@@ -66,10 +77,26 @@
     return lines.join('');
   }
 
-  function fixSubtitleFile(content, format) {
-    const kind = (format || '').toLowerCase() || (/^\ufeff?WEBVTT(?:\s|$)/i.test(content) ? 'vtt' : /^\s*\[Script Info\]/im.test(content) ? 'ass' : 'srt');
-    if (kind === 'ass') return processASS(content);
-    return processCues(content, kind === 'vtt');
+  // Pure Arabic UTF-16 can have no NUL bytes. Only consider it when bytes
+  // contain suspicious C0 controls and one byte order yields predominantly
+  // Arabic letters; otherwise leave ambiguous input for the user to review.
+  function guessArabicUtf16(bytes) {
+    if (bytes.length < 8 || bytes.length % 2) return null;
+    const sample = bytes.subarray(0, Math.min(bytes.length, 4096));
+    let controls = 0;
+    for (const byte of sample) if (byte < 32 && byte !== 9 && byte !== 10 && byte !== 13) controls++;
+    if (controls < 2 || controls < sample.length / 8) return null;
+    const candidates = [];
+    for (const encoding of ['utf-16le', 'utf-16be']) {
+      try {
+        const text = new TextDecoder(encoding, { fatal: true }).decode(sample);
+        const chars = Array.from(text);
+        const arabic = chars.filter(ch => /\p{Script=Arabic}/u.test(ch) && /\p{Letter}/u.test(ch)).length;
+        const bad = chars.filter(ch => /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\ufffd]/u.test(ch)).length;
+        if (arabic >= 4 && arabic / chars.length >= 0.6 && bad === 0) candidates.push({ encoding, arabic });
+      } catch (_) { /* invalid UTF-16 */ }
+    }
+    return candidates.length === 1 ? candidates[0].encoding : null;
   }
 
   function decodeAuto(buffer) {
@@ -87,10 +114,22 @@
       let even = 0, odd = 0;
       const length = Math.min(bytes.length, 4096);
       for (let i = 0; i < length; i++) if (bytes[i] === 0) (i % 2 ? odd++ : even++);
-      if (length >= 8 && odd > length / 8 && even < odd / 4) encoding = 'utf-16le';
-      else if (length >= 8 && even > length / 8 && odd < even / 4) encoding = 'utf-16be';
-      else {
-        try { return { text: new TextDecoder('utf-8', { fatal: true }).decode(bytes), encoding: 'UTF-8' }; }
+      if (bytes.length % 2 === 0 && length >= 8 && odd > length / 8 && even < odd / 4) encoding = 'utf-16le';
+      else if (bytes.length % 2 === 0 && length >= 8 && even > length / 8 && odd < even / 4) encoding = 'utf-16be';
+      if (encoding) {
+        try { return { text: new TextDecoder(encoding, { fatal: true }).decode(bytes), encoding: encoding.toUpperCase(), guessed: true }; }
+        catch (_) { encoding = null; }
+      }
+      {
+        const arabicUtf16 = guessArabicUtf16(bytes);
+        if (arabicUtf16) {
+          try { return { text: new TextDecoder(arabicUtf16, { fatal: true }).decode(bytes), encoding: arabicUtf16.toUpperCase(), guessed: true }; }
+          catch (_) { /* Not valid across the full file; continue detection. */ }
+        }
+        try {
+          const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+          return { text, encoding: 'UTF-8', guessed: /[\u0000-\u0008\u000b\u000c\u000e-\u001f]/u.test(text) };
+        }
         catch (_) {
           // Statistical detection is uncertain, particularly for short subtitle files.
           // Keep the Arabic-oriented fallback unless the detector has a stronger guess.
@@ -104,10 +143,24 @@
         }
       }
     }
-    return { text: new TextDecoder(encoding).decode(bytes), encoding: encoding.toUpperCase() };
+    return { text: new TextDecoder(encoding, { fatal: true }).decode(bytes), encoding: encoding.toUpperCase() };
   }
 
-  const api = { fixText, fixSubtitleFile, decodeAuto };
+  // Also returns how many cue text lines were found so callers can warn when
+  // a malformed file silently yields no subtitles.
+  function processWithReport(content, format) {
+    const kind = (format || '').toLowerCase() || (/^\ufeff?WEBVTT(?:\s|$)/i.test(content) ? 'vtt' : /^\s*\[Script Info\]/im.test(content) ? 'ass' : 'srt');
+    if (kind === 'ass') return { text: processASS(content), kind };
+    const text = processCues(content, kind === 'vtt');
+    const cues = text.match(/^\s*(?:\d{2,}:)?\d{2}:\d{2}[,.]\d{1,3}\s*-->\s*(?:\d{2,}:)?\d{2}:\d{2}[,.]\d{1,3}/gm) || [];
+    return { text, kind, cueCount: cues.length };
+  }
+
+  function fixSubtitleFile(content, format) {
+    return processWithReport(content, format).text;
+  }
+
+  const api = { fixText, fixSubtitleFile, processWithReport, decodeAuto };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.SubtitleFix = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);

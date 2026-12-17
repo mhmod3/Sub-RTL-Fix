@@ -317,7 +317,7 @@
 <script src="vendor/jschardet.min.js"></script>
 <script src="subtitle.js"></script>
 <script>
-const { fixSubtitleFile, decodeAuto } = SubtitleFix;
+const { processWithReport, decodeAuto } = SubtitleFix;
 
 // ============================================================
 //  إدارة الملفات
@@ -517,8 +517,9 @@ function processSingleFile(index) {
   renderFileList();
 
   try {
-    const fixed = fixSubtitleFile(item.decodedText, item.name.split('.').pop());
-    item.fixedText = fixed;
+    const report = processWithReport(item.decodedText, item.name.split('.').pop());
+    item.fixedText = report.text;
+    item.cueCount = report.cueCount;
     item.status = 'done';
   } catch (err) {
     item.status = 'error';
@@ -529,6 +530,10 @@ function processSingleFile(index) {
     showPreview(index);
   }
   updateProcessAllButton();
+  if (report.cueCount === 0 && (item.decodedText || '').trim()) {
+    globalStatus.textContent = 'تمت معالجة "' + item.name + '"، لكن لم يُعثر على أي ترجمة داخله؛ تحقق من بنية الملف في المعاينة.';
+    globalStatus.className = 'status-msg error';
+  }
 }
 
 // ============================================================

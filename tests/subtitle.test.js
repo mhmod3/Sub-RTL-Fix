@@ -1,6 +1,6 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { fixText, fixSubtitleFile, decodeAuto } = require('../subtitle.js');
+const { fixText, fixSubtitleFile, processWithReport, decodeAuto } = require('../subtitle.js');
 const R = '\u202b', P = '\u202c';
 
 test('only RTL text gets an embedding and existing controls are preserved', () => {
@@ -64,4 +64,47 @@ test('vendored scripts work in a browser-like context without network or CommonJ
   }
   assert.equal(context.SubtitleFix.fixText('مرحبا 42'), R + 'مرحبا 42' + P);
   assert.match(context.SubtitleFix.decodeAuto(Uint8Array.from([0xe3, 0xd1, 0xcd, 0xc8, 0xc7])).text, /^مرحبا$/);
+});
+
+test('accepts common malformed SRT timing without changing the timing lines', () => {
+  for (const timestamp of ['00:00:01,05 --> 00:00:02,05', '00:00:01,000-->00:00:02,000', '00:00:01 --> 00:00:02']) {
+    const input = `1\r\n${timestamp}\r\nمرحبا\r\n`;
+    const expected = input.replace('مرحبا', R + 'مرحبا' + P);
+    assert.equal(fixSubtitleFile(input, 'srt'), expected);
+    assert.equal(fixSubtitleFile(expected, 'srt'), expected);
+  }
+});
+test('recovers VTT timing after a malformed NOTE but keeps other blocks intact', () => {
+  const input = 'WEBVTT\n\nNOTE comment\n00:00:01.000 --> 00:00:02.000\nمرحبا\n';
+  assert.equal(fixSubtitleFile(input, 'vtt'), input.replace('مرحبا', R + 'مرحبا' + P));
+  const style = 'WEBVTT\n\nSTYLE\n00:00:01.000 --> 00:00:02.000\nمرحبا\n';
+  assert.equal(fixSubtitleFile(style, 'vtt'), style);
+  const note = 'WEBVTT\n\nNOTE تذكير\nتعليق\n\n00:01.000 --> 00:02.000\nأهلا\n';
+  assert.equal(fixSubtitleFile(note, 'vtt'), note.replace('أهلا', R + 'أهلا' + P));
+});
+test('guesses pure Arabic UTF-16 both byte orders and flags ambiguous text', () => {
+  const le = Buffer.from('مرحبا', 'utf16le');
+  const be = Buffer.from(le).swap16();
+  for (const [bytes, encoding] of [[le, 'UTF-16LE'], [be, 'UTF-16BE']]) {
+    const result = decodeAuto(bytes);
+    assert.equal(result.text, 'مرحبا');
+    assert.equal(result.encoding, encoding);
+    assert.equal(result.guessed, true);
+  }
+  const ascii16 = decodeAuto(Buffer.from('1\n00:00\nمرحبا', 'utf16le'));
+  assert.equal(ascii16.guessed, true);
+  assert.equal(decodeAuto(Buffer.from('English text')).text, 'English text');
+  assert.equal(decodeAuto(Buffer.from('a\x06b')).guessed, true);
+  assert.equal(decodeAuto(Buffer.from('مرحبا', 'utf8')).text, 'مرحبا');
+  assert.throws(() => decodeAuto(Uint8Array.from([255,254,65])), /encoded data/i);
+});
+
+test('recovers VTT timing after the WEBVTT header and reports unparsable files', () => {
+  const input = 'WEBVTT\n00:00:01.000 --> 00:00:02.000\nمرحبا\n';
+  const expected = input.replace('مرحبا', R + 'مرحبا' + P);
+  assert.equal(fixSubtitleFile(input, 'vtt'), expected);
+  const report = processWithReport(input, 'vtt');
+  assert.equal(report.text, expected);
+  assert.equal(report.cueCount, 1);
+  assert.equal(processWithReport('WEBVTT\n\nSTYLE\n::cue { color: red }\n\nHello\n', 'vtt').cueCount, 0);
 });
