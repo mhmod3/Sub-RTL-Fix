@@ -287,7 +287,7 @@
   <div class="sub">
     <span>أداة لضبط اتجاه النصوص في ملفات الترجمة</span>
     <span class="format-hint">يدعم الصيغ: SRT، VTT، ASS – إمكانية معالجة عدة ملفات</span>
-    <span class="warning-note">لا تضف ملفات تدعم RTL بالفعل.</span>
+    <span class="warning-note">تُحفظ علامات الاتجاه الموجودة؛ قد تختلف النتيجة حسب مشغّل الفيديو.</span>
   </div>
 
   <div class="drop" id="dropZone">
@@ -313,189 +313,16 @@
   <div id="globalStatus" class="status-msg"></div>
 </div>
 
+<script src="subtitle.js"></script>
 <script>
-// ============================================================
-//  دوال String.prototype الأساسية
-// ============================================================
-if (!String.prototype.clearFormatting) {
-  Object.assign(String.prototype, {
-    clearFormatting: function() {
-      // إزالة جميع أحكام الاتجاه وأحرف التحكم (FF, CR, TAB, NBSP)
-      return this.replace(/[\u202A\u202B\u202C\u202D\u202E\u200E\u200F\u200C\u200D\u000C\u000D\u0009\u00A0]/g, '');
-    },
-    toRTL: function() {
-      return '\u202B' + this + '\u202C';
-    },
-    toLTR: function() {
-      return '\u202A' + this + '\u202C';
-    }
-  });
-}
-
-function extractTags(text) {
-  const tags = [];
-  const stripped = text.replace(/<[^>]*>|\\{[^}]*\\}/g, function(match) {
-    tags.push(match);
-    return '\x00' + (tags.length - 1) + '\x00';
-  });
-  return { stripped, tags };
-}
-
-function restoreTags(text, tags) {
-  return text.replace(/\x00(\d+)\x00/g, function(_, idx) {
-    return tags[parseInt(idx)] || '';
-  });
-}
-
-function fixTextWithRTL(text) {
-  if (!text) return text;
-  const { stripped, tags } = extractTags(text);
-  let cleaned = stripped.clearFormatting();
-  const lines = cleaned.split('\n');
-  const fixedLines = lines.map(line => line.toRTL());
-  let fixed = fixedLines.join('\n');
-  return restoreTags(fixed, tags);
-}
-
-function detectFormat(content) {
-  if (/^\[Script Info\]/im.test(content) || /^Dialogue:/im.test(content)) return 'ass';
-  if (/^WEBVTT/i.test(content.trim())) return 'vtt';
-  return 'srt';
-}
-
-// ============================================================
-//  معالجة SRT و VTT مع فلتر إزالة الأسطر الوهمية
-// ============================================================
-function processSRT(content) {
-  const blocks = content.split(/\n\s*\n/);
-  const processed = blocks.map(block => {
-    let lines = block.split('\n');
-    // تصفية الأسطر التي تتكون فقط من أحكام اتجاه أو أحرف تحكم
-    lines = lines.filter(line => {
-      if (line.length === 0) return true; // سطر فارغ حقيقي
-      const cleaned = line.clearFormatting().trim();
-      if (cleaned === '') return false; // سطر وهمي
-      return true;
-    });
-    if (lines.length < 3) return block;
-    const number = lines[0];
-    const time = lines[1];
-    const textLines = lines.slice(2);
-    if (textLines.length === 0) return block;
-    let text = textLines.join('\n');
-    text = fixTextWithRTL(text);
-    const fixedLines = text.split('\n');
-    return [number, time, ...fixedLines].join('\n');
-  });
-  return processed.join('\n\n');
-}
-
-function processVTT(content) {
-  const lines = content.split('\n');
-  let headerEnd = 0;
-  for (let i = 0; i < lines.length; i++) {
-    if (lines[i].includes('-->')) {
-      headerEnd = i;
-      break;
-    }
-  }
-  const header = lines.slice(0, headerEnd).join('\n');
-  const body = lines.slice(headerEnd).join('\n');
-  const fixedBody = processSRT(body);
-  return header + '\n' + fixedBody;
-}
-
-// ============================================================
-//  معالجة ASS – بدون أي فلتر للأسطر، فقط تعديل النص داخل الحقول
-// ============================================================
-function processASS(content) {
-  const lines = content.split('\n');
-  const processed = lines.map(line => {
-    if (line.startsWith('Dialogue:')) {
-      const parts = line.split(',');
-      if (parts.length < 10) return line;
-      const textPart = parts.slice(9).join(',');
-      const fixedText = fixTextWithRTL(textPart);
-      const newParts = parts.slice(0, 9);
-      newParts.push(fixedText);
-      return newParts.join(',');
-    }
-    if (line.startsWith('Title:')) {
-      const titleMatch = line.match(/^Title:\s*(.*)/);
-      if (titleMatch) {
-        const titleText = titleMatch[1];
-        const fixed = fixTextWithRTL(titleText);
-        return 'Title: ' + fixed;
-      }
-    }
-    // نعيد باقي الأسطر كما هي دون تغيير (بما فيها الأسطر الفارغة)
-    return line;
-  });
-  return processed.join('\n');
-}
-
-function fixSubtitleFile(content) {
-  const format = detectFormat(content);
-  switch (format) {
-    case 'ass': return processASS(content);
-    case 'vtt': return processVTT(content);
-    default: return processSRT(content);
-  }
-}
-
-// ============================================================
-//  اكتشاف الترميز التلقائي
-// ============================================================
-function scoreText(text) {
-  let score = 0;
-  const total = text.length;
-  if (total === 0) return 0;
-  let arabic = 0, latin = 0, digits = 0, punct = 0, bad = 0;
-  for (let i = 0; i < total; i++) {
-    const ch = text.charCodeAt(i);
-    if (ch >= 0x0600 && ch <= 0x06FF) arabic++;
-    else if ((ch >= 0x0041 && ch <= 0x005A) || (ch >= 0x0061 && ch <= 0x007A)) latin++;
-    else if (ch >= 0x0030 && ch <= 0x0039) digits++;
-    else if (ch === 0x0020 || ch === 0x002E || ch === 0x002C || ch === 0x003F || ch === 0x0021 ||
-             ch === 0x003B || ch === 0x003A || ch === 0x002D || ch === 0x005F || ch === 0x0028 ||
-             ch === 0x0029 || ch === 0x005B || ch === 0x005D || ch === 0x007B || ch === 0x007D ||
-             ch === 0x002F || ch === 0x005C || ch === 0x0040 || ch === 0x0023 || ch === 0x0024 ||
-             ch === 0x0025 || ch === 0x005E || ch === 0x0026 || ch === 0x002A) punct++;
-    else if (ch > 0x007F && ch < 0x0600) bad++;
-  }
-  const good = arabic + latin + digits + punct;
-  const goodRatio = good / total;
-  const badPenalty = bad / total * 0.5;
-  const arabicBonus = Math.min(arabic / total * 0.3, 0.3);
-  return goodRatio - badPenalty + arabicBonus;
-}
-
-function decodeAuto(buffer) {
-  const encodings = ['UTF-8', 'windows-1256', 'ISO-8859-6', 'UTF-16LE', 'UTF-16BE', 'CP1256'];
-  let best = null;
-  let bestScore = -Infinity;
-  for (let enc of encodings) {
-    try {
-      const decoder = new TextDecoder(enc, { fatal: false });
-      const decoded = decoder.decode(buffer);
-      const score = scoreText(decoded);
-      if (score > bestScore) {
-        bestScore = score;
-        best = { text: decoded, encoding: enc };
-      }
-    } catch { continue; }
-  }
-  if (best) return best;
-  const fallback = new TextDecoder('UTF-8', { fatal: false });
-  const decoded = fallback.decode(buffer);
-  return { text: decoded, encoding: 'UTF-8 (fallback)' };
-}
+const { fixSubtitleFile, decodeAuto } = SubtitleFix;
 
 // ============================================================
 //  إدارة الملفات
 // ============================================================
 let fileItems = [];
 let currentPreviewIndex = -1;
+let listGeneration = 0;
 
 const fileInput = document.getElementById('fileInput');
 const dropZone = document.getElementById('dropZone');
@@ -560,10 +387,12 @@ function renderFileList() {
       'unsupported': 'غير مدعوم'
     };
     const statusClass = item.status;
-    const nameDisplay = item.name.length > 35 ? item.name.slice(0, 32) + '…' : item.name;
+    const escapeHTML = value => value.replace(/[&<>"']/g, ch => ({'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'}[ch]));
+    const nameDisplay = escapeHTML(item.name.length > 35 ? item.name.slice(0, 32) + '…' : item.name);
+    const safeName = escapeHTML(item.name);
     html += `
       <div class="file-item" data-index="${index}">
-        <span class="name" title="${item.name}">${nameDisplay}</span>
+        <span class="name" title="${safeName}">${nameDisplay}</span>
         <span class="status ${statusClass}">${statusMap[item.status] || item.status}</span>
         <div class="actions">
           ${item.status === 'done' ? `<button class="download" data-index="${index}">تحميل</button>` : ''}
@@ -623,7 +452,9 @@ function addFile(file) {
   }
 
   const reader = new FileReader();
+  const generation = listGeneration;
   reader.onload = function(e) {
+    if (generation !== listGeneration) return;
     const buffer = e.target.result;
     const result = decodeAuto(buffer);
     const decoded = result.text;
@@ -641,6 +472,7 @@ function addFile(file) {
     globalStatus.className = 'status-msg success';
   };
   reader.onerror = function(err) {
+    if (generation !== listGeneration) return;
     fileItems.push({
       name: file.name,
       file: file,
@@ -676,7 +508,7 @@ function processSingleFile(index) {
   renderFileList();
 
   try {
-    const fixed = fixSubtitleFile(item.decodedText);
+    const fixed = fixSubtitleFile(item.decodedText, item.name.split('.').pop());
     item.fixedText = fixed;
     item.status = 'done';
   } catch (err) {
@@ -695,7 +527,7 @@ function processSingleFile(index) {
 // ============================================================
 function downloadFile(index) {
   const item = fileItems[index];
-  if (!item || item.status !== 'done' || !item.fixedText) return;
+  if (!item || item.status !== 'done' || item.fixedText === null) return;
 
   const originalExt = item.name.includes('.') ? item.name.split('.').pop().toLowerCase() : 'srt';
   const mimeTypes = {
@@ -720,32 +552,20 @@ function downloadFile(index) {
 }
 
 function processAllFiles() {
-  const readyIndices = [];
-  fileItems.forEach((item, idx) => {
-    if (item.status === 'ready') readyIndices.push(idx);
-  });
-  if (readyIndices.length === 0) {
+  const readyItems = fileItems.filter(item => item.status === 'ready');
+  if (!readyItems.length) {
     globalStatus.textContent = 'لا توجد ملفات جاهزة للمعالجة.';
     globalStatus.className = 'status-msg error';
     return;
   }
-  globalStatus.textContent = 'جارِ معالجة ' + readyIndices.length + ' ملف...';
-  globalStatus.className = 'status-msg';
-
-  let processedCount = 0;
-  readyIndices.forEach((idx, i) => {
-    setTimeout(() => {
-      processSingleFile(idx);
-      processedCount++;
-      if (processedCount === readyIndices.length) {
-        globalStatus.textContent = 'تمت معالجة ' + processedCount + ' ملف بنجاح.';
-        globalStatus.className = 'status-msg success';
-      }
-    }, i * 150);
-  });
+  readyItems.forEach(item => processSingleFile(fileItems.indexOf(item)));
+  const failed = readyItems.filter(item => item.status === 'error').length;
+  globalStatus.textContent = failed ? `تعذرت معالجة ${failed} من أصل ${readyItems.length} ملف.` : `تمت معالجة ${readyItems.length} ملف بنجاح.`;
+  globalStatus.className = failed ? 'status-msg error' : 'status-msg success';
 }
 
 function clearAll() {
+  listGeneration++;
   if (fileItems.length > 0) {
     fileItems = [];
     closePreview();
