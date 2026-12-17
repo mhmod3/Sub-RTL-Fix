@@ -313,6 +313,8 @@
   <div id="globalStatus" class="status-msg"></div>
 </div>
 
+<script src="vendor/bidi.min.js"></script>
+<script src="vendor/jschardet.min.js"></script>
 <script src="subtitle.js"></script>
 <script>
 const { fixSubtitleFile, decodeAuto } = SubtitleFix;
@@ -456,7 +458,14 @@ function addFile(file) {
   reader.onload = function(e) {
     if (generation !== listGeneration) return;
     const buffer = e.target.result;
-    const result = decodeAuto(buffer);
+    let result;
+    try { result = decodeAuto(buffer); } catch (err) {
+      fileItems.push({ name: file.name, file, status: 'error', error: err.message });
+      renderFileList();
+      globalStatus.textContent = err.message;
+      globalStatus.className = 'status-msg error';
+      return;
+    }
     const decoded = result.text;
     fileItems.push({
       name: file.name,
@@ -468,7 +477,7 @@ function addFile(file) {
       encoding: result.encoding
     });
     renderFileList();
-    globalStatus.textContent = 'تمت إضافة "' + file.name + '" (' + result.encoding + ')';
+    globalStatus.textContent = 'تمت إضافة "' + file.name + '" (' + result.encoding + ')' + (result.guessed ? ' — الترميز تقديري؛ راجع المعاينة.' : '');
     globalStatus.className = 'status-msg success';
   };
   reader.onerror = function(err) {

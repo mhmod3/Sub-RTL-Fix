@@ -2,7 +2,8 @@
  * implementation in the subtitle renderer; characters are never reordered. */
 (function (root) {
   'use strict';
-  const RTL = /[\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufefc]/u;
+  const bidi = (typeof module !== 'undefined' && module.exports ? require('./vendor/bidi.min.js') : root.bidi_js)();
+  const detector = typeof module !== 'undefined' && module.exports ? require('./vendor/jschardet.min.js') : root.jschardet;
   const CONTROLS = /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/u;
   const RLE = '\u202b', PDF = '\u202c';
 
@@ -10,7 +11,10 @@
     // Existing directional controls may be intentional, including nested runs.
     // Do not add a second embedding or try to guess the author's intent.
     const visible = text.replace(/<[^>]*>|\{[^}]*\}/g, '');
-    if (!RTL.test(visible) || CONTROLS.test(text)) return text;
+    if (CONTROLS.test(text) || !Array.from(visible).some(ch => {
+      const type = bidi.getBidiCharTypeName(ch);
+      return type === 'R' || type === 'AL';
+    })) return text;
     return RLE + text + PDF;
   }
 
@@ -71,6 +75,10 @@
   function decodeAuto(buffer) {
     const bytes = new Uint8Array(buffer);
     let encoding;
+    if ((bytes[0] === 0xff && bytes[1] === 0xfe && bytes[2] === 0 && bytes[3] === 0) ||
+        (bytes[0] === 0 && bytes[1] === 0 && bytes[2] === 0xfe && bytes[3] === 0xff)) {
+      throw new Error('ترميز UTF-32 غير مدعوم؛ حوّل الملف إلى UTF-8 أولاً.');
+    }
     if (bytes[0] === 0xff && bytes[1] === 0xfe) encoding = 'utf-16le';
     else if (bytes[0] === 0xfe && bytes[1] === 0xff) encoding = 'utf-16be';
     else if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) encoding = 'utf-8';
@@ -83,7 +91,17 @@
       else if (length >= 8 && even > length / 8 && odd < even / 4) encoding = 'utf-16be';
       else {
         try { return { text: new TextDecoder('utf-8', { fatal: true }).decode(bytes), encoding: 'UTF-8' }; }
-        catch (_) { encoding = 'windows-1256'; }
+        catch (_) {
+          // Statistical detection is uncertain, particularly for short subtitle files.
+          // Keep the Arabic-oriented fallback unless the detector has a stronger guess.
+          let guess;
+          try { guess = detector.detect(bytes.subarray(0, 65536)); } catch (_) { /* use fallback */ }
+          encoding = 'windows-1256';
+          if (guess && guess.encoding && guess.confidence >= 0.35 && guess.mimeType !== 'application/octet-stream') {
+            try { new TextDecoder(guess.encoding); encoding = guess.encoding; } catch (_) { /* unsupported label */ }
+          }
+          return { text: new TextDecoder(encoding).decode(bytes), encoding: encoding.toUpperCase(), guessed: true };
+        }
       }
     }
     return { text: new TextDecoder(encoding).decode(bytes), encoding: encoding.toUpperCase() };
