@@ -34,3 +34,34 @@ test('decoding prioritizes valid UTF-8 and detects UTF-16 and Windows-1256', () 
   assert.equal(decodeAuto(Buffer.from('1\n00:00\nمرحبا', 'utf16le')).text, '1\n00:00\nمرحبا');
   assert.equal(decodeAuto(Buffer.from([0xe3, 0xd1, 0xcd, 0xc8, 0xc7])).text, 'مرحبا');
 });
+
+test('Unicode bidi classes avoid treating Arabic digits and punctuation as RTL letters', () => {
+  assert.equal(fixText('١٢٣، 45'), '١٢٣، 45');
+  assert.equal(fixText('😀 English 123'), '😀 English 123');
+  assert.equal(fixText('𞤀 123'), R + '𞤀 123' + P);
+  assert.equal(fixText('<span title="العربية">English</span>'), '<span title="العربية">English</span>');
+});
+test('statistical detection handles representative legacy subtitle text and labels guesses', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const arabic = decodeAuto(fs.readFileSync(path.join(__dirname, 'cp1256.bin')));
+  const russian = decodeAuto(fs.readFileSync(path.join(__dirname, 'cp1251.bin')));
+  assert.equal(arabic.encoding, 'WINDOWS-1256');
+  assert.match(arabic.text, /^مرحبا بكم/);
+  assert.equal(russian.encoding, 'WINDOWS-1251');
+  assert.match(russian.text, /^Это русский/);
+  assert.equal(arabic.guessed, true);
+  assert.equal(russian.guessed, true);
+  assert.throws(() => decodeAuto(Uint8Array.from([255, 254, 0, 0, 65, 0, 0, 0])), /UTF-32/);
+});
+test('vendored scripts work in a browser-like context without network or CommonJS', () => {
+  const fs = require('node:fs');
+  const vm = require('node:vm');
+  const path = require('node:path');
+  const context = vm.createContext({ TextDecoder, TextEncoder, Uint8Array, ArrayBuffer, atob, console });
+  for (const file of ['vendor/bidi.min.js', 'vendor/jschardet.min.js', 'subtitle.js']) {
+    vm.runInContext(fs.readFileSync(path.join(__dirname, '..', file), 'utf8'), context);
+  }
+  assert.equal(context.SubtitleFix.fixText('مرحبا 42'), R + 'مرحبا 42' + P);
+  assert.match(context.SubtitleFix.decodeAuto(Uint8Array.from([0xe3, 0xd1, 0xcd, 0xc8, 0xc7])).text, /^مرحبا$/);
+});
